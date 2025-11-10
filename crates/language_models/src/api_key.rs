@@ -280,7 +280,7 @@ impl LoadStatus {
 }
 
 #[derive(Debug, Clone)]
-enum ApiKeySource {
+pub enum ApiKeySource {
     EnvVar(SharedString),
     SystemKeychain,
 }

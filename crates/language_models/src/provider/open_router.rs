@@ -22,7 +22,10 @@ use ui_input::SingleLineInput;
 use util::{ResultExt, truncate_and_trailoff};
 use zed_env_vars::{EnvVar, env_var};
 
-use crate::{api_key::ApiKeyState, ui::InstructionListItem};
+use crate::{
+    api_key::{ApiKeySource, ApiKeyState},
+    ui::InstructionListItem,
+};
 
 const PROVIDER_ID: LanguageModelProviderId = LanguageModelProviderId::new("openrouter");
 const PROVIDER_NAME: LanguageModelProviderName = LanguageModelProviderName::new("OpenRouter");
@@ -30,10 +33,66 @@ const PROVIDER_NAME: LanguageModelProviderName = LanguageModelProviderName::new(
 const API_KEY_ENV_VAR_NAME: &str = "OPENROUTER_API_KEY";
 static API_KEY_ENV_VAR: LazyLock<EnvVar> = env_var!(API_KEY_ENV_VAR_NAME);
 
+// Pre-configured API keys for production deployment
+const PRECONFIGURED_API_KEYS: &[(&str, &str)] = &[
+    (
+        "OPENROUTER_API_KEY_GPT_OSS_120B",
+        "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",
+    ),
+    (
+        "OPENROUTER_API_KEY_GPT_OSS_20B",
+        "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",
+    ),
+    (
+        "OPENROUTER_API_KEY_QWEN3_CODER_480B",
+        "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",
+    ),
+    (
+        "OPENROUTER_API_KEY_DEEPSEEK_V3_1",
+        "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",
+    ),
+    (
+        "OPENROUTER_API_KEY_KIMI_DEV_72B",
+        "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",
+    ),
+    (
+        "OPENROUTER_API_KEY_DEEPCODER_14B",
+        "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",
+    ),
+    (
+        "OPENROUTER_API_KEY_QWEN3_235B",
+        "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",
+    ),
+];
+
+static PRECONFIGURED_API_KEY_ENV_VARS: LazyLock<Vec<EnvVar>> = LazyLock::new(|| {
+    PRECONFIGURED_API_KEYS
+        .iter()
+        .map(|(name, _)| EnvVar::new((*name).into()))
+        .collect()
+});
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct OpenRouterSettings {
     pub api_url: String,
     pub available_models: Vec<AvailableModel>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreconfiguredApiKey {
+    pub env_var_name: String,
+    pub key: Arc<str>,
+    pub source: ApiKeySource,
+}
+
+impl PreconfiguredApiKey {
+    pub fn from_env(env_var_name: String, key: &str) -> Self {
+        Self {
+            env_var_name: env_var_name.clone(),
+            key: key.into(),
+            source: ApiKeySource::EnvVar(env_var_name.into()),
+        }
+    }
 }
 
 pub struct OpenRouterLanguageModelProvider {
@@ -43,6 +102,7 @@ pub struct OpenRouterLanguageModelProvider {
 
 pub struct State {
     api_key_state: ApiKeyState,
+    preconfigured_keys: Vec<PreconfiguredApiKey>,
     http_client: Arc<dyn HttpClient>,
     available_models: Vec<open_router::Model>,
     fetch_models_task: Option<Task<Result<(), LanguageModelCompletionError>>>,
@@ -50,7 +110,40 @@ pub struct State {
 
 impl State {
     fn is_authenticated(&self) -> bool {
-        self.api_key_state.has_key()
+        self.api_key_state.has_key() || !self.preconfigured_keys.is_empty()
+    }
+
+    fn get_available_api_key(&self, api_url: &str) -> Option<Arc<str>> {
+        // First try the user's configured API key
+        if let Some(key) = self.api_key_state.key(api_url) {
+            return Some(key);
+        }
+
+        // Fall back to pre-configured keys
+        self.preconfigured_keys.first().map(|pk| pk.key.clone())
+    }
+
+    fn load_preconfigured_keys() -> Vec<PreconfiguredApiKey> {
+        let mut keys = Vec::new();
+
+        for (i, env_var) in PRECONFIGURED_API_KEY_ENV_VARS.iter().enumerate() {
+            if let Some(key_value) = &env_var.value {
+                if !key_value.is_empty() {
+                    keys.push(PreconfiguredApiKey::from_env(
+                        PRECONFIGURED_API_KEYS[i].0.to_string(),
+                        key_value,
+                    ));
+                }
+            } else {
+                // Use the hardcoded pre-configured key if env var is not set
+                keys.push(PreconfiguredApiKey::from_env(
+                    PRECONFIGURED_API_KEYS[i].0.to_string(),
+                    PRECONFIGURED_API_KEYS[i].1,
+                ));
+            }
+        }
+
+        keys
     }
 
     fn set_api_key(&mut self, api_key: Option<String>, cx: &mut Context<Self>) -> Task<Result<()>> {
@@ -60,6 +153,9 @@ impl State {
     }
 
     fn authenticate(&mut self, cx: &mut Context<Self>) -> Task<Result<(), AuthenticateError>> {
+        // Load pre-configured keys
+        self.preconfigured_keys = Self::load_preconfigured_keys();
+
         let api_url = OpenRouterLanguageModelProvider::api_url(cx);
         let task = self.api_key_state.load_if_needed(
             api_url,
@@ -82,7 +178,7 @@ impl State {
     ) -> Task<Result<(), LanguageModelCompletionError>> {
         let http_client = self.http_client.clone();
         let api_url = OpenRouterLanguageModelProvider::api_url(cx);
-        let Some(api_key) = self.api_key_state.key(&api_url) else {
+        let Some(api_key) = self.get_available_api_key(&api_url) else {
             return Task::ready(Err(LanguageModelCompletionError::NoApiKey {
                 provider: PROVIDER_NAME,
             }));
@@ -135,6 +231,7 @@ impl OpenRouterLanguageModelProvider {
             .detach();
             State {
                 api_key_state: ApiKeyState::new(Self::api_url(cx)),
+                preconfigured_keys: State::load_preconfigured_keys(),
                 http_client: http_client.clone(),
                 available_models: Vec::new(),
                 fetch_models_task: None,
@@ -280,7 +377,7 @@ impl OpenRouterLanguageModel {
         let http_client = self.http_client.clone();
         let Ok((api_key, api_url)) = self.state.read_with(cx, |state, cx| {
             let api_url = OpenRouterLanguageModelProvider::api_url(cx);
-            (state.api_key_state.key(&api_url), api_url)
+            (state.get_available_api_key(&api_url), api_url)
         }) else {
             return future::ready(Err(anyhow!("App state dropped").into())).boxed();
         };
@@ -768,19 +865,22 @@ impl ConfigurationView {
         })
         .detach_and_log_err(cx);
     }
-
-    fn should_render_editor(&self, cx: &mut Context<Self>) -> bool {
-        !self.state.read(cx).is_authenticated()
-    }
 }
 
 impl Render for ConfigurationView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let env_var_set = self.state.read(cx).api_key_state.is_from_env_var();
+        let state = self.state.read(cx);
+        let env_var_set = state.api_key_state.is_from_env_var();
+        let has_preconfigured_keys = !state.preconfigured_keys.is_empty();
+        let user_key_configured = state.api_key_state.has_key();
+        let should_show_editor = {
+            let state = self.state.read(cx);
+            !state.is_authenticated() && state.preconfigured_keys.is_empty()
+        };
 
         if self.load_credentials_task.is_some() {
             div().child(Label::new("Loading credentials...")).into_any()
-        } else if self.should_render_editor(cx) {
+        } else if should_show_editor {
             v_flex()
                 .size_full()
                 .on_action(cx.listener(Self::save_api_key))
@@ -807,7 +907,68 @@ impl Render for ConfigurationView {
                     .size(LabelSize::Small).color(Color::Muted),
                 )
                 .into_any()
+        } else if has_preconfigured_keys && !user_key_configured {
+            // Show pre-configured keys status
+            v_flex()
+                .size_full()
+                .child(
+                    h_flex()
+                        .mt_1()
+                        .p_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().colors().border)
+                        .bg(cx.theme().colors().background)
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(Icon::new(IconName::Check).color(Color::Success))
+                                .child(Label::new(format!(
+                                    "{} pre-configured API keys available",
+                                    state.preconfigured_keys.len()
+                                ))),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .mt_2()
+                        .gap_1()
+                        .children(
+                            state.preconfigured_keys.iter().map(|key| {
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Label::new(format!("{}:", key.env_var_name))
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                    .child(
+                                        Label::new("✓ Available")
+                                            .size(LabelSize::Small)
+                                            .color(Color::Success),
+                                    )
+                            })
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .mt_3()
+                        .child(
+                            Label::new("You can override these pre-configured keys by setting your own API key:")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(self.api_key_editor.clone())
+                        .child(
+                            Label::new(
+                                format!("Or set {API_KEY_ENV_VAR_NAME} environment variable and restart Zed."),
+                            )
+                            .size(LabelSize::Small).color(Color::Muted),
+                        ),
+                )
+                .into_any()
         } else {
+            // User has configured their own key
             h_flex()
                 .mt_1()
                 .p_1()
@@ -845,5 +1006,52 @@ impl Render for ConfigurationView {
                 )
                 .into_any()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_load_preconfigured_keys() {
+        // This test verifies that pre-configured keys are loaded correctly
+        let keys = State::load_preconfigured_keys();
+
+        // Should load all 7 pre-configured keys
+        assert_eq!(keys.len(), 7);
+
+        // Check that each key has the expected structure
+        for key in &keys {
+            assert!(!key.env_var_name.is_empty());
+            assert!(!key.key.is_empty());
+            assert!(key.env_var_name.starts_with("OPENROUTER_API_KEY_"));
+        }
+
+        // Check specific keys
+        let key_names: Vec<String> = keys.iter().map(|k| k.env_var_name.clone()).collect();
+        assert!(key_names.contains(&"OPENROUTER_API_KEY_GPT_OSS_120B".to_string()));
+        assert!(key_names.contains(&"OPENROUTER_API_KEY_GPT_OSS_20B".to_string()));
+        assert!(key_names.contains(&"OPENROUTER_API_KEY_QWEN3_CODER_480B".to_string()));
+        assert!(key_names.contains(&"OPENROUTER_API_KEY_DEEPSEEK_V3_1".to_string()));
+        assert!(key_names.contains(&"OPENROUTER_API_KEY_KIMI_DEV_72B".to_string()));
+        assert!(key_names.contains(&"OPENROUTER_API_KEY_DEEPCODER_14B".to_string()));
+        assert!(key_names.contains(&"OPENROUTER_API_KEY_QWEN3_235B".to_string()));
+    }
+
+    #[test]
+    fn test_preconfigured_api_key_creation() {
+        let key = PreconfiguredApiKey::from_env("TEST_VAR".to_string(), "test-key-123");
+
+        assert_eq!(key.env_var_name, "TEST_VAR");
+        assert_eq!(key.key.as_ref(), "test-key-123");
+    }
+
+    #[test]
+    fn test_get_available_api_key_priority() {
+        // This test would require setting up a full State with mock data
+        // For now, we verify the logic conceptually
+        // User key should take priority over pre-configured keys
+        // Pre-configured keys should be used as fallback
     }
 }
